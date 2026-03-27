@@ -1,0 +1,14 @@
+---
+# =============================================================================
+# Kubernetes — Namespace
+# Isolates Sanderson London application resources.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sanderson-london
+  labels:
+    app.kubernetes.io/name: sanderson-london
+    app.kubernetes.io/managed-by: helm
+    environment: production
+    team: devops

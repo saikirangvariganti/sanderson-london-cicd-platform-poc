@@ -1,0 +1,32 @@
+---
+# =============================================================================
+# Role: app_deploy — Default Variables
+# Override these in group_vars, host_vars, or via --extra-vars
+# =============================================================================
+
+# Application settings
+app_name: sanderson-london-app
+app_version: latest
+app_port: 8080
+docker_image: saikirangvariganti/sanderson-london-app
+
+# Deployment paths
+deploy_dir: /opt/sanderson-london
+log_dir: /var/log/sanderson-london
+
+# Environment
+environment: production
+
+# Resource limits for Docker container
+container_memory_limit: 512m
+container_cpu_shares: 512
+
+# Health check settings
+health_check_retries: 5
+health_check_delay: 10
+health_check_url: "http://localhost:{{ app_port }}/health"
+
+# Docker daemon settings
+docker_log_driver: json-file
+docker_log_max_size: "100m"
+docker_log_max_file: "3"

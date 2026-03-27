@@ -1,0 +1,93 @@
+---
+# =============================================================================
+# Role: app_deploy — Tasks
+# Installs Docker, pulls the application image, and starts the container.
+# =============================================================================
+
+- name: Install Docker prerequisites
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+    state: present
+  when: ansible_os_family == "Debian"
+
+- name: Add Docker GPG key
+  ansible.builtin.apt_key:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    state: present
+  when: ansible_os_family == "Debian"
+
+- name: Add Docker repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+    state: present
+  when: ansible_os_family == "Debian"
+
+- name: Install Docker Engine
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+  when: ansible_os_family == "Debian"
+
+- name: Ensure Docker service is started and enabled
+  ansible.builtin.systemd:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Pull application Docker image
+  community.docker.docker_image:
+    name: "{{ docker_image }}:{{ app_version }}"
+    source: pull
+    force_source: true
+
+- name: Stop existing application container (if running)
+  community.docker.docker_container:
+    name: "{{ app_name }}"
+    state: absent
+  ignore_errors: true
+
+- name: Start application container
+  community.docker.docker_container:
+    name: "{{ app_name }}"
+    image: "{{ docker_image }}:{{ app_version }}"
+    state: started
+    restart_policy: unless-stopped
+    ports:
+      - "{{ app_port }}:8080"
+    env:
+      APP_ENV: "{{ environment | default('production') }}"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - "{{ log_dir }}:/app/logs"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+- name: Wait for container to be healthy
+  ansible.builtin.pause:
+    seconds: 15
+
+- name: Verify container is running
+  community.docker.docker_container_info:
+    name: "{{ app_name }}"
+  register: container_info
+
+- name: Assert container is running
+  ansible.builtin.assert:
+    that:
+      - container_info.container.State.Running == true
+    fail_msg: "Container {{ app_name }} is not running"
+    success_msg: "Container {{ app_name }} is running successfully"

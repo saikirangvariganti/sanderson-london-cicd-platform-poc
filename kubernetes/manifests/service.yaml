@@ -1,0 +1,140 @@
+---
+# =============================================================================
+# Sanderson London — Kubernetes Service Definitions
+# ClusterIP service for internal routing + LoadBalancer/Ingress for external.
+# =============================================================================
+
+# Internal ClusterIP service (pod-to-pod within cluster)
+apiVersion: v1
+kind: Service
+metadata:
+  name: sanderson-app
+  namespace: sanderson-london
+  labels:
+    app: sanderson-app
+    environment: dev
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9090"
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  selector:
+    app: sanderson-app
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 8080
+    - name: metrics
+      protocol: TCP
+      port: 9090
+      targetPort: 9090
+  sessionAffinity: None
+
+---
+# Headless service for StatefulSet-style DNS (if needed)
+apiVersion: v1
+kind: Service
+metadata:
+  name: sanderson-app-headless
+  namespace: sanderson-london
+  labels:
+    app: sanderson-app
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app: sanderson-app
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: 8080
+
+---
+# Ingress — routes external HTTPS traffic via ALB Ingress Controller
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sanderson-app-ingress
+  namespace: sanderson-london
+  labels:
+    app: sanderson-app
+  annotations:
+    # AWS ALB Ingress Controller annotations
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443},{"HTTP":80}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:eu-west-2:123456789012:certificate/xxx
+    alb.ingress.kubernetes.io/healthcheck-path: /health/ready
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "15"
+    alb.ingress.kubernetes.io/healthcheck-timeout-seconds: "5"
+    alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: "3"
+    alb.ingress.kubernetes.io/load-balancer-attributes: >
+      idle_timeout.timeout_seconds=60,
+      routing.http2.enabled=true,
+      access_logs.s3.enabled=true,
+      access_logs.s3.bucket=sanderson-london-alb-logs
+spec:
+  rules:
+    - host: app.dev.sanderson-london.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sanderson-app
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - app.dev.sanderson-london.internal
+      secretName: sanderson-app-tls
+
+---
+# NetworkPolicy — restrict ingress to only ALB and monitoring scrape
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sanderson-app-netpol
+  namespace: sanderson-london
+spec:
+  podSelector:
+    matchLabels:
+      app: sanderson-app
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow HTTP from ALB (any node in cluster)
+    - ports:
+        - protocol: TCP
+          port: 8080
+    # Allow Prometheus scrape on metrics port
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # Allow DNS
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS outbound (for external API calls)
+    - ports:
+        - protocol: TCP
+          port: 443
+    # Allow database access
+    - ports:
+        - protocol: TCP
+          port: 5432

@@ -1,0 +1,248 @@
+---
+# =============================================================================
+# Sanderson London — Kubernetes Application Deployment
+# Deploys the sanderson-app container to the EKS cluster with rolling
+# updates, resource limits, liveness/readiness probes, and PodDisruptionBudget.
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sanderson-app
+  namespace: sanderson-london
+  labels:
+    app: sanderson-app
+    version: "1.0.0"
+    environment: dev
+    managed-by: helm
+  annotations:
+    deployment.kubernetes.io/revision: "1"
+    description: "Sanderson London main application deployment"
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: sanderson-app
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: sanderson-app
+        version: "1.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: sanderson-app
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      # Prefer spreading pods across AZs
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: sanderson-app
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: sanderson-app
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: sanderson-app
+          image: 123456789012.dkr.ecr.eu-west-2.amazonaws.com/sanderson-app:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+
+          env:
+            - name: APP_ENV
+              valueFrom:
+                configMapKeyRef:
+                  name: sanderson-app-config
+                  key: APP_ENV
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: sanderson-app-config
+                  key: LOG_LEVEL
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sanderson-app-secrets
+                  key: DATABASE_URL
+            - name: APP_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sanderson-app-secrets
+                  key: APP_SECRET_KEY
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12  # Allow up to 60s for startup
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: app-logs
+              mountPath: /app/logs
+            - name: app-config
+              mountPath: /app/config
+              readOnly: true
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: app-logs
+          emptyDir: {}
+        - name: app-config
+          configMap:
+            name: sanderson-app-config
+
+      terminationGracePeriodSeconds: 60
+
+      imagePullSecrets:
+        - name: ecr-registry-secret
+
+---
+# PodDisruptionBudget — ensure at least 2 pods remain during node drain
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sanderson-app-pdb
+  namespace: sanderson-london
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: sanderson-app
+
+---
+# ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sanderson-app-config
+  namespace: sanderson-london
+data:
+  APP_ENV: "dev"
+  LOG_LEVEL: "info"
+  METRICS_PORT: "9090"
+  SERVER_PORT: "8080"
+
+---
+# ServiceAccount
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sanderson-app
+  namespace: sanderson-london
+  labels:
+    app: sanderson-app
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/sanderson-app-irsa-role
+
+---
+# HorizontalPodAutoscaler
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sanderson-app-hpa
+  namespace: sanderson-london
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sanderson-app
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80

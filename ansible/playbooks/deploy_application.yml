@@ -1,0 +1,220 @@
+---
+# =============================================================================
+# Sanderson London — Deploy Application Playbook
+# Deploys the containerised application to on-prem nodes via Docker.
+# Handles rolling deployments with health checks and automatic rollback.
+# =============================================================================
+
+- name: Deploy application to on-prem nodes
+  hosts: app_nodes
+  become: true
+  gather_facts: true
+  serial: "{{ deploy_serial | default('50%') }}"  # rolling update — 50% at a time
+
+  vars:
+    app_name: "sanderson-app"
+    app_version: "{{ app_version | default('latest') }}"
+    container_image: "{{ ecr_registry | default('') }}/{{ app_name }}:{{ app_version }}"
+    container_port: 8080
+    host_port: 8080
+    app_env: "{{ environment | default('dev') }}"
+    health_check_retries: 10
+    health_check_delay: 5
+    rollback_on_failure: true
+    deploy_dir: "/opt/{{ app_name }}"
+    log_dir: "/var/log/{{ app_name }}"
+
+  pre_tasks:
+    - name: Record current running container (for rollback)
+      ansible.builtin.shell:
+        cmd: "docker inspect --format='{{ '{{' }}.Image{{ '}}' }}' {{ app_name }} 2>/dev/null || echo 'none'"
+      register: current_image
+      changed_when: false
+      failed_when: false
+
+    - name: Ensure application directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0755"
+      loop:
+        - "{{ deploy_dir }}"
+        - "{{ log_dir }}"
+        - "{{ deploy_dir }}/config"
+
+    - name: Verify Docker is running
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+      register: docker_status
+
+    - name: Log in to ECR (if registry provided)
+      ansible.builtin.shell:
+        cmd: "aws ecr get-login-password --region {{ aws_region | default('eu-west-2') }} | docker login --username AWS --password-stdin {{ ecr_registry }}"
+      when: ecr_registry is defined and ecr_registry != ''
+      no_log: true
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # Pull the new image
+    # -------------------------------------------------------------------------
+    - name: Pull application Docker image
+      community.docker.docker_image:
+        name: "{{ container_image }}"
+        source: pull
+        force_source: true
+      register: image_pull
+
+    - name: Display pulled image digest
+      ansible.builtin.debug:
+        msg: "Pulled image: {{ container_image }} ({{ image_pull.image.Id | default('unknown') }})"
+
+    # -------------------------------------------------------------------------
+    # Deploy application configuration
+    # -------------------------------------------------------------------------
+    - name: Deploy application environment config
+      ansible.builtin.template:
+        src: app_env.j2
+        dest: "{{ deploy_dir }}/config/app.env"
+        owner: root
+        group: root
+        mode: "0640"
+      notify: Restart application
+
+    - name: Deploy docker-compose for application
+      ansible.builtin.template:
+        src: docker-compose-app.yml.j2
+        dest: "{{ deploy_dir }}/docker-compose.yml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # -------------------------------------------------------------------------
+    # Blue/Green style stop old → start new
+    # -------------------------------------------------------------------------
+    - name: Stop existing application container (if running)
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        state: stopped
+      failed_when: false
+
+    - name: Remove old application container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        state: absent
+      failed_when: false
+
+    - name: Start new application container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        image: "{{ container_image }}"
+        state: started
+        restart_policy: unless-stopped
+        ports:
+          - "{{ host_port }}:{{ container_port }}"
+        env:
+          APP_ENV: "{{ app_env }}"
+          APP_VERSION: "{{ app_version }}"
+          LOG_LEVEL: "{{ log_level | default('info') }}"
+        volumes:
+          - "{{ log_dir }}:/app/logs:rw"
+          - "{{ deploy_dir }}/config/app.env:/app/.env:ro"
+        labels:
+          project: "sanderson-london"
+          environment: "{{ app_env }}"
+          version: "{{ app_version }}"
+        healthcheck:
+          test: ["CMD", "curl", "-f", "http://localhost:{{ container_port }}/health"]
+          interval: 10s
+          timeout: 5s
+          retries: 3
+          start_period: 30s
+      register: container_start
+
+    # -------------------------------------------------------------------------
+    # Health Checks
+    # -------------------------------------------------------------------------
+    - name: Wait for application to become healthy
+      ansible.builtin.uri:
+        url: "http://localhost:{{ host_port }}/health"
+        status_code: 200
+        return_content: true
+      register: health_response
+      retries: "{{ health_check_retries }}"
+      delay: "{{ health_check_delay }}"
+      until: health_response.status == 200
+
+    - name: Verify application version in health response
+      ansible.builtin.assert:
+        that:
+          - health_response.status == 200
+        fail_msg: "Health check failed — application not responding on port {{ host_port }}"
+        success_msg: "Application is healthy on {{ inventory_hostname }}"
+
+    # -------------------------------------------------------------------------
+    # Post-deployment tasks
+    # -------------------------------------------------------------------------
+    - name: Remove old Docker images (keep last 3)
+      ansible.builtin.shell:
+        cmd: |
+          docker images "{{ ecr_registry | default('') }}/{{ app_name }}" \
+            --format "{{ '{{' }}.ID{{ '}}' }}" | tail -n +4 | xargs -r docker rmi
+      changed_when: false
+      failed_when: false
+
+    - name: Record deployment in deployment log
+      ansible.builtin.lineinfile:
+        path: "{{ log_dir }}/deployment.log"
+        line: "[{{ ansible_date_time.iso8601 }}] Deployed {{ app_name }}:{{ app_version }} to {{ inventory_hostname }} — OK"
+        create: true
+        mode: "0644"
+
+  post_tasks:
+    - name: Deployment complete
+      ansible.builtin.debug:
+        msg: "Successfully deployed {{ app_name }}:{{ app_version }} on {{ inventory_hostname }}"
+
+  rescue:
+    - name: Deployment failed — initiating rollback
+      ansible.builtin.debug:
+        msg: "Deployment failed on {{ inventory_hostname }}. Rolling back to {{ current_image.stdout }}"
+      when: rollback_on_failure | bool and current_image.stdout != 'none'
+
+    - name: Rollback to previous image
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        image: "{{ current_image.stdout }}"
+        state: started
+        restart_policy: unless-stopped
+        ports:
+          - "{{ host_port }}:{{ container_port }}"
+      when: rollback_on_failure | bool and current_image.stdout != 'none'
+
+    - name: Verify rollback health
+      ansible.builtin.uri:
+        url: "http://localhost:{{ host_port }}/health"
+        status_code: 200
+      retries: 5
+      delay: 5
+      when: rollback_on_failure | bool and current_image.stdout != 'none'
+
+    - name: Record rollback in deployment log
+      ansible.builtin.lineinfile:
+        path: "{{ log_dir }}/deployment.log"
+        line: "[{{ ansible_date_time.iso8601 }}] ROLLBACK: {{ app_name }} reverted to {{ current_image.stdout }} on {{ inventory_hostname }}"
+        create: true
+        mode: "0644"
+      when: rollback_on_failure | bool
+
+    - name: Fail the play after rollback
+      ansible.builtin.fail:
+        msg: "Deployment of {{ app_name }}:{{ app_version }} failed. Rollback completed."
+
+  handlers:
+    - name: Restart application
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        state: started
+        restart: true

@@ -1,0 +1,61 @@
+---
+# =============================================================================
+# Sanderson London — Application Deployment Playbook
+# Deploys the containerised application to on-prem-simulated nodes.
+# Usage: ansible-playbook -i ansible/inventory/hosts.ini ansible/deploy.yml
+#        --extra-vars "app_version=1.2.0"
+# =============================================================================
+
+- name: Deploy Sanderson London CI/CD Application
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    app_name: sanderson-london-app
+    app_version: "{{ app_version | default('latest') }}"
+    app_port: 8080
+    docker_image: "saikirangvariganti/sanderson-london-app"
+    deploy_dir: /opt/sanderson-london
+    log_dir: /var/log/sanderson-london
+
+  pre_tasks:
+    - name: Ensure deployment directory exists
+      ansible.builtin.file:
+        path: "{{ deploy_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure log directory exists
+      ansible.builtin.file:
+        path: "{{ log_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Update apt cache (Debian/Ubuntu)
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+  roles:
+    - role: app_deploy
+
+  post_tasks:
+    - name: Verify application health endpoint
+      ansible.builtin.uri:
+        url: "http://localhost:{{ app_port }}/health"
+        return_content: true
+        status_code: 200
+      register: health_check
+      retries: 5
+      delay: 10
+      until: health_check.status == 200
+
+    - name: Print deployment success message
+      ansible.builtin.debug:
+        msg: "Application {{ app_name }}:{{ app_version }} deployed successfully on {{ inventory_hostname }}"

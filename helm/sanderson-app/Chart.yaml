@@ -1,0 +1,19 @@
+apiVersion: v2
+name: sanderson-app
+description: >
+  Helm chart for the Sanderson London CI/CD Platform demo application.
+  Deploys the Flask app with Kubernetes Deployment, Service, Ingress, and HPA.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - devops
+  - cicd
+  - flask
+  - kubernetes
+home: https://github.com/saikirangvariganti/sanderson-london-cicd-platform-poc
+sources:
+  - https://github.com/saikirangvariganti/sanderson-london-cicd-platform-poc
+maintainers:
+  - name: Sai Kiran Goud Variganti
+    email: kiransaivarisai@gmail.com
